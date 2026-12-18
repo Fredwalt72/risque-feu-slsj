@@ -60,6 +60,13 @@
   #champ-reponse{flex:1 1 220px;padding:10px 12px;font-size:1rem;border:1px solid #999;border-radius:6px}
   #bouton-reponse{background:#0A5C6E;color:#fff;border:0;border-radius:6px;padding:10px 18px;font-size:1rem;font-weight:700;cursor:pointer}
   #bouton-reponse:disabled{opacity:.6;cursor:wait}
+  #corps-codes{font-size:.85rem;line-height:1.5;padding:0 10px 10px}
+  #corps-codes input{width:100%;box-sizing:border-box;padding:6px 8px;margin:3px 0;border:1px solid #999;border-radius:6px;font-size:.9rem}
+  #corps-codes button{background:#0A5C6E;color:#fff;border:0;border-radius:6px;padding:7px 12px;font-weight:700;cursor:pointer;margin:4px 0}
+  #corps-codes button.supprimer-code{background:#fff;color:#a33;border:1px solid #a33;padding:3px 9px;font-size:.8rem}
+  #corps-codes .code-cree{background:#fdf3e3;border:2px solid #0A5C6E;border-radius:8px;padding:8px;margin:6px 0;word-break:break-all}
+  #corps-codes ul{list-style:none;margin:6px 0;padding:0}
+  #corps-codes li{border-top:1px solid #e3ddcf;padding:6px 0}
   #bouton-verrouiller{background:#fff;color:#0A5C6E;border:1px solid #0A5C6E;border-radius:6px;padding:6px 12px;font-size:.85rem;font-weight:700;cursor:pointer;margin-top:14px}
   .legende .taux-lot{white-space:nowrap}
   .legende input.taux{width:48px;padding:1px 4px;font-size:.82rem;border:1px solid #999;border-radius:4px;margin-left:5px}
@@ -316,6 +323,10 @@
   async function demanderCle(code, reponse){
     const corps = {code};
     if(reponse !== undefined) corps.reponse = reponse;
+    // Session cliente retenue (même appareil qui se réauthentifie) :
+    // le serveur reconnaît l'appareil et ne le refuse pas comme un
+    // deuxième appareil. Sans effet pour les codes propriétaire.
+    try { const ses = localStorage.getItem('risquefeu.sessionclient.v1'); if(ses) corps.session = ses; } catch(e){}
     const r = await fetch(URL_VERROU, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
@@ -324,9 +335,72 @@
     let d = null;
     try { d = await r.json(); } catch(err){ /* réponse non JSON */ }
     if(r.ok && d && d.ok && d.maintenance) return {maintenance: true};
-    if(r.ok && d && d.ok && d.cle) return {cle: d.cle, role: d.role || null};
+    if(r.ok && d && d.ok && d.cle) return {cle: d.cle, role: d.role || null, session: d.session || null};
+    if(d && d.dejaEnUtilisation) return {dejaEnUtilisation: true};
     if(d && d.question) return {question: true};
     return {};
+  }
+
+  // ===== Codes clients INDIVIDUELS (2026-12-17) =====
+  // Chaque personne a SON code, lié à un nom par le propriétaire, et
+  // supprimable par lui. Le code est retenu sur l'appareil du client
+  // (comme la clé cliente) pour être revérifié par le serveur à CHAQUE
+  // nouvelle recherche : code supprimé = refus immédiat et
+  // reverrouillage. L'ancien code commun ne fonctionne plus.
+  const CLE_CODE_CLIENT = 'risquefeu.codeclient.v1';
+  const CLE_SESSION_CLIENT = 'risquefeu.sessionclient.v1';
+  function codeClientStocke(){
+    try { return localStorage.getItem(CLE_CODE_CLIENT); } catch(e){ return null; }
+  }
+  function sessionClienteStockee(){
+    try { return localStorage.getItem(CLE_SESSION_CLIENT); } catch(e){ return null; }
+  }
+  // Retourne 'ok', 'revoque' (code supprimé ou inconnu), 'reauth'
+  // (seuil aléatoire de 30 à 50 recherches atteint : code redemandé),
+  // 'expire' (session expirée : minuit passé, 30 minutes d'inactivité
+  // ou autre appareil) ou 'reseau' (serveur injoignable : on ne
+  // reverrouille pas, la recherche attend).
+  async function verifierCodeClient(contexte){
+    const code = codeClientStocke();
+    if(!code) return 'revoque';
+    try {
+      const r = await fetch(URL_BASE_VERROU + '/verifier-client', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({code, session: sessionClienteStockee(), contexte})
+      });
+      if(r.ok) return 'ok';
+      if(r.status === 401){
+        let d = null;
+        try { d = await r.json(); } catch(e){}
+        if(d && d.reauth) return 'reauth';
+        if(d && d.sessionExpiree) return 'expire';
+        return 'revoque';
+      }
+      return 'reseau';
+    } catch(e){ return 'reseau'; }
+  }
+  function messageReverrouillage(etat){
+    if(etat === 'reauth') return 'Pour continuer, entre ton code personnel de nouveau.';
+    if(etat === 'expire') return 'Ta session est expirée. Entre ton code personnel de nouveau.';
+    return 'Ton accès a été retiré. Communique avec Frédéric Waltzing pour un nouveau code personnel.';
+  }
+  function reverrouillerClient(etat){
+    try {
+      localStorage.removeItem(CLE_STOCKAGE);
+      localStorage.removeItem(CLE_ROLE);
+      localStorage.removeItem(CLE_CODE_CLIENT);
+      localStorage.removeItem(CLE_SESSION_CLIENT);
+      sessionStorage.setItem('risquefeu.msgverrou', messageReverrouillage(etat));
+    } catch(e){}
+    location.reload();
+  }
+  // Garde de recherche : true si la recherche peut partir.
+  async function gardeRechercheClient(afficherMsg){
+    const etat = await verifierCodeClient('recherche');
+    if(etat === 'ok') return true;
+    if(etat !== 'reseau'){ reverrouillerClient(etat); return false; }
+    if(afficherMsg) afficherMsg('⚠️ Vérification de ton accès impossible pour le moment — réessaie dans un instant.');
+    return false;
   }
 
   /* __LOGIQUE_LOT__ */
@@ -791,10 +865,12 @@
   // majoration locale, avec les mêmes % que ceux poussés au serveur.
   async function demanderDistancesLot(numero){
     try {
+      let cleStockee = null;
+      try { cleStockee = localStorage.getItem(CLE_STOCKAGE); } catch(e){}
       const r = await fetch(URL_BASE_VERROU + '/prime', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({numero})
+        body: JSON.stringify({numero, cle: cleStockee})
       });
       if(!r.ok) return null;
       const d = await r.json();
@@ -1062,6 +1138,105 @@
     minuteurEnvoiTaux = setTimeout(envoyerTauxServeur, 800);
   }
 
+  // ===== Panneau « Codes clients » (propriétaire seulement) =====
+  // Un code par personne, lié à un nom, supprimable. Le serveur ne
+  // garde que des empreintes : un code créé ne peut pas être relu, il
+  // s'affiche une seule fois ici pour être transmis à la personne.
+  function echapperHtml(t){
+    return String(t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  async function appelCodesClients(corps){
+    let cleStockee = null;
+    try { cleStockee = localStorage.getItem(CLE_STOCKAGE); } catch(e){}
+    const r = await fetch(URL_BASE_VERROU + '/codes-clients', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(Object.assign({cle: cleStockee}, corps))
+    });
+    let d = null;
+    try { d = await r.json(); } catch(e){}
+    return {statut: r.status, d};
+  }
+  function fmtDateHeure(iso){
+    if(!iso) return 'jamais';
+    const d = new Date(iso);
+    if(isNaN(d)) return iso;
+    return d.toLocaleString('fr-CA', {dateStyle:'medium', timeStyle:'short'});
+  }
+  async function rafraichirListeCodes(){
+    const liste = document.getElementById('liste-codes-clients');
+    if(!liste) return;
+    liste.innerHTML = '<li>Chargement…</li>';
+    try {
+      const {d} = await appelCodesClients({action:'lister'});
+      if(!d || !d.ok || !Array.isArray(d.codes)){
+        liste.innerHTML = '<li>Liste injoignable pour le moment.</li>';
+        return;
+      }
+      if(!d.codes.length){
+        liste.innerHTML = '<li>Aucun code actif.</li>';
+        return;
+      }
+      liste.innerHTML = d.codes.map(c =>
+        '<li><b>' + echapperHtml(c.nom) + '</b><br>' +
+        'Créé le ' + echapperHtml(fmtDateHeure(c.creeLe)) + '<br>' +
+        'Dernière activité : ' + echapperHtml(fmtDateHeure(c.derniereConnexion)) +
+        (c.enUtilisation ? ' · <b>En utilisation</b>' : '') +
+        (c.seuil ? ' · Recherches : ' + echapperHtml(c.compteur) + ' / ' + echapperHtml(c.seuil) : '') + '<br>' +
+        '<button type="button" class="supprimer-code" data-supprimer-code="' + echapperHtml(c.id) +
+        '" data-nom-code="' + echapperHtml(c.nom) + '">Supprimer ce code</button></li>'
+      ).join('');
+      liste.querySelectorAll('[data-supprimer-code]').forEach(b => {
+        b.addEventListener('click', async () => {
+          const nom = b.getAttribute('data-nom-code');
+          if(!confirm('Supprimer le code de ' + nom + ' ? La personne perdra l\u2019accès dès sa prochaine recherche.')) return;
+          b.disabled = true;
+          try {
+            const {d: ds} = await appelCodesClients({action:'supprimer', id: b.getAttribute('data-supprimer-code')});
+            if(ds && ds.ok) await rafraichirListeCodes();
+            else { b.disabled = false; alert('Suppression impossible pour le moment.'); }
+          } catch(e){ b.disabled = false; alert('Suppression impossible pour le moment.'); }
+        });
+      });
+    } catch(e){
+      liste.innerHTML = '<li>Liste injoignable pour le moment.</li>';
+    }
+  }
+  function initPanneauCodes(){
+    const bouton = document.getElementById('bouton-creer-code');
+    if(!bouton) return;
+    bouton.addEventListener('click', async () => {
+      const nom = document.getElementById('champ-nom-code').value.trim();
+      const codeChoisi = document.getElementById('champ-code-choisi').value.trim();
+      const zone = document.getElementById('resultat-code-cree');
+      if(!nom){ zone.innerHTML = 'Écris d\u2019abord le nom de la personne.'; return; }
+      bouton.disabled = true;
+      try {
+        const corps = {action:'creer', nom};
+        if(codeChoisi) corps.codeChoisi = codeChoisi;
+        const {statut, d} = await appelCodesClients(corps);
+        if(d && d.ok){
+          zone.innerHTML = '<div class="code-cree">Code de <b>' + echapperHtml(d.nom) +
+            '</b> : <b>' + echapperHtml(d.code) + '</b><br>' +
+            'Note-le et transmets-le à la personne : il ne sera plus affiché.</div>';
+          document.getElementById('champ-nom-code').value = '';
+          document.getElementById('champ-code-choisi').value = '';
+          await rafraichirListeCodes();
+        } else if(statut === 409 && d && d.erreur === 'nom-existant'){
+          zone.innerHTML = 'Un code actif porte déjà ce nom.';
+        } else if(statut === 409 && d && d.erreur === 'code-existant'){
+          zone.innerHTML = 'Ce code est déjà utilisé par une autre personne.';
+        } else if(d && d.erreur === 'code'){
+          zone.innerHTML = 'Code refusé : 6 à 64 caractères, sans espace.';
+        } else {
+          zone.innerHTML = 'Création impossible pour le moment.';
+        }
+      } catch(e){
+        zone.innerHTML = 'Création impossible pour le moment.';
+      } finally { bouton.disabled = false; }
+    });
+    rafraichirListeCodes();
+  }
+
   async function dechiffrerJson(nomFichier){
     const r = await fetch('donnees/' + nomFichier + '.enc');
     if(!r.ok) throw new Error('fichier chiffré introuvable : ' + nomFichier);
@@ -1086,7 +1261,7 @@
   // le serveur accepte la connexion mais n'émet aucune clé — on efface tout
   // accès mémorisé et on affiche l'écran « Plateforme en maintenance ».
   function afficherMaintenance(){
-    try { localStorage.removeItem(CLE_STOCKAGE); localStorage.removeItem(CLE_ROLE); } catch(e){}
+    try { localStorage.removeItem(CLE_STOCKAGE); localStorage.removeItem(CLE_ROLE); localStorage.removeItem(CLE_CODE_CLIENT); localStorage.removeItem(CLE_SESSION_CLIENT); } catch(e){}
     roleSession = null;
     cleDonnees = null;
     codeEnAttente = null;
@@ -1095,7 +1270,7 @@
     $('maintenance').style.display = 'block';
   }
 
-  async function deverrouiller(brute, role){
+  async function deverrouiller(brute, role, codeClient, sessionCliente){
     if(role === 'client'){
       // Espace client : la clé reçue est la clé CLIENTE — elle ne déchiffre
       // QUE les résumés par lot (donnees-clients/). Aucun index, aucune
@@ -1105,6 +1280,8 @@
       try {
         localStorage.setItem(CLE_STOCKAGE, enb64(brute));
         localStorage.setItem(CLE_ROLE, 'client');
+        if(codeClient) localStorage.setItem(CLE_CODE_CLIENT, codeClient);
+        if(sessionCliente) localStorage.setItem(CLE_SESSION_CLIENT, sessionCliente);
       } catch(err){}
       codeEnAttente = null;
       demarrerClient();
@@ -1116,6 +1293,8 @@
       localStorage.setItem(CLE_STOCKAGE, enb64(brute));
       if(roleSession) localStorage.setItem(CLE_ROLE, roleSession);
       else localStorage.removeItem(CLE_ROLE);
+      localStorage.removeItem(CLE_CODE_CLIENT);
+      localStorage.removeItem(CLE_SESSION_CLIENT);
     } catch(err){}
     codeEnAttente = null;
     demarrer();
@@ -1133,7 +1312,13 @@
     $('msg-verrou').textContent = 'Vérification du code…';
     try {
       const res = await demanderCle(code);
-      if(res.cle){ await deverrouiller(deb64(res.cle).buffer, res.role); return; }
+      if(res.cle){ await deverrouiller(deb64(res.cle).buffer, res.role, code, res.session); return; }
+      if(res.dejaEnUtilisation){
+        afficherErreur('Ce code est déjà en utilisation sur un autre appareil. ' +
+          'Réessaie plus tard : une session sans activité depuis 30 minutes libère le code.');
+        $('msg-verrou').textContent = '';
+        return;
+      }
       if(res.maintenance){ afficherMaintenance(); return; }
       if(res.question){
         // Étape 2 requise : accès associés à deux facteurs (code + question de sécurité).
@@ -1175,6 +1360,15 @@
     } finally { bouton.disabled = false; }
   });
 
+  // Message laissé par un reverrouillage (code client supprimé).
+  try {
+    const msgReverrou = sessionStorage.getItem('risquefeu.msgverrou');
+    if(msgReverrou){
+      sessionStorage.removeItem('risquefeu.msgverrou');
+      afficherErreur(msgReverrou);
+    }
+  } catch(e){}
+
   // Déverrouillage automatique si une clé est retenue sur cet appareil.
   (async () => {
     let stockee = null;
@@ -1190,8 +1384,26 @@
     }
     try {
       if(roleSession === 'client'){
-        // Session cliente retenue : on rouvre l'espace client directement
-        // (la clé stockée est la clé cliente, pas la clé maîtresse).
+        // Session cliente retenue : le code personnel est REVÉRIFIÉ par
+        // le serveur avant de rouvrir (un code supprimé, ou une vieille
+        // session de l'ancien code commun sans code retenu, reste
+        // verrouillée). La clé stockée est la clé cliente, pas la clé
+        // maîtresse.
+        const etat = await verifierCodeClient('ouverture');
+        if(etat !== 'ok' && etat !== 'reseau'){
+          try { localStorage.removeItem(CLE_STOCKAGE); localStorage.removeItem(CLE_ROLE); localStorage.removeItem(CLE_CODE_CLIENT); localStorage.removeItem(CLE_SESSION_CLIENT); } catch(e){}
+          roleSession = null;
+          $('msg-verrou').textContent = '';
+          afficherErreur(etat === 'revoque'
+            ? 'Ton accès a été retiré, ou ton ancien code ne fonctionne plus. Entre ton code personnel.'
+            : messageReverrouillage(etat));
+          return;
+        }
+        if(etat === 'reseau'){
+          $('msg-verrou').textContent = '';
+          afficherErreur('Vérification de ton accès impossible pour le moment — réessaie dans un instant.');
+          return;
+        }
         cleDonnees = await crypto.subtle.importKey('raw', deb64(stockee).buffer, 'AES-GCM', false, ['decrypt']);
         demarrerClient();
         return;
@@ -1231,7 +1443,7 @@
   });
 
   function verrouillerAppareil(){
-    try { localStorage.removeItem(CLE_STOCKAGE); localStorage.removeItem(CLE_ROLE); } catch(err){}
+    try { localStorage.removeItem(CLE_STOCKAGE); localStorage.removeItem(CLE_ROLE); localStorage.removeItem(CLE_CODE_CLIENT); localStorage.removeItem(CLE_SESSION_CLIENT); } catch(err){}
     location.reload();
   }
 
@@ -1433,6 +1645,18 @@
       return d;
     };
     ctrlCol.addTo(carte);
+    if(roleEstProprietaire(roleSession)){
+      const corpsCodes = document.getElementById('corps-codes');
+      const basculeCodes = document.getElementById('bascule-codes');
+      if(corpsCodes && basculeCodes){
+        basculeCodes.addEventListener('click', () => basculerCorps(corpsCodes, basculeCodes));
+        document.getElementById('entete-codes').addEventListener('click', (e) => {
+          if(e.target.closest('button, input')) return;
+          basculerCorps(corpsCodes, basculeCodes);
+        });
+      }
+      initPanneauCodes();
+    }
 
     const cocheCad = document.getElementById('coche-cadastre');
     // Case « Cadastre (lots) » cochée par défaut (demande de Frédéric,
@@ -1723,6 +1947,8 @@
     }
 
     async function choisirLotClient(numero, depuisCarte){
+      // Chaque nouvelle recherche revérifie le code personnel.
+      if(!(await gardeRechercheClient(m => { msgLot.textContent = m; }))) return;
       listeLots.innerHTML = '';
       const chiffresNouveau = numero.replace(/\D/g, '');
       const idxExistant = selectionClient.findIndex(sel => sel.chiffres === chiffresNouveau);
@@ -1956,8 +2182,14 @@
         const r = await fetch(URL_BASE_VERROU + '/prime', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({numero})
+          body: JSON.stringify({numero, codeClient: codeClientStocke(), sessionClient: sessionClienteStockee()})
         });
+        if(r.status === 401){
+          let d401 = null;
+          try { d401 = await r.json(); } catch(e){}
+          reverrouillerClient(d401 && d401.reauth ? 'reauth' : (d401 && d401.sessionExpiree ? 'expire' : 'revoque'));
+          return null;
+        }
         if(!r.ok) return null;
         const d = await r.json();
         if(d && d.nonAssurable === true){
@@ -2058,6 +2290,7 @@
     }
 
     async function afficherFicheClient(numero){
+      if(!(await gardeRechercheClient(m => { msgLot.textContent = m; }))) return;
       const seq = ++seqFicheClient;
       annulerRevel();
       // Le bloc s'ouvre D'ABORD et on le rend visible dans la colonne des
@@ -2283,7 +2516,13 @@
     async function demanderPrimeClientMulti(chiffresList){
       try {
         const r = await fetch(URL_BASE_VERROU + '/prime', { method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ numeros: chiffresList }) });
+          body: JSON.stringify({ numeros: chiffresList, codeClient: codeClientStocke(), sessionClient: sessionClienteStockee() }) });
+        if(r.status === 401){
+          let d401 = null;
+          try { d401 = await r.json(); } catch(e){}
+          reverrouillerClient(d401 && d401.reauth ? 'reauth' : (d401 && d401.sessionExpiree ? 'expire' : 'revoque'));
+          return null;
+        }
         if(!r.ok) return null;
         const d = await r.json();
         if(!d || d.ok !== true) return null;
@@ -2322,6 +2561,7 @@
     // lot, dans l'ordre du dossier. La prime vient du mode multi de
     // /prime (composition unique côté serveur).
     async function afficherFicheClientCombinee(){
+      if(!(await gardeRechercheClient(m => { msgLot.textContent = m; }))) return;
       const dossier = selectionClient.slice();
       if(dossier.length < 2) return;
       const seq = ++seqFicheClient;
@@ -2623,7 +2863,22 @@
           '<div class="corps-bloc legende" id="corps-legende">' +
             construireLegendeHtml(roleSession, tauxActuels()).replace('<b>Prédisposition au feu</b><br>', '') +
           '</div>' +
-        '</div>';
+        '</div>' +
+        (roleEstProprietaire(roleSession) ?
+        '<div class="bloc-panneau" id="bloc-codes">' +
+          '<div class="entete-bloc" id="entete-codes">' +
+            '<span class="titre-bloc">Codes clients</span>' +
+            '<button type="button" class="bascule-bloc" id="bascule-codes" aria-label="Réduire ou déployer les codes clients">−</button>' +
+          '</div>' +
+          '<div class="corps-bloc" id="corps-codes">' +
+            '<p>Un code par personne, lié à son nom. Supprimer un code coupe l\u2019accès dès sa prochaine recherche.</p>' +
+            '<input type="text" id="champ-nom-code" placeholder="Nom de la personne" autocomplete="off" aria-label="Nom de la personne">' +
+            '<input type="text" id="champ-code-choisi" placeholder="Code choisi (vide = généré)" autocomplete="off" aria-label="Code choisi, facultatif">' +
+            '<button type="button" id="bouton-creer-code">Générer le code</button>' +
+            '<div id="resultat-code-cree"></div>' +
+            '<ul id="liste-codes-clients"></ul>' +
+          '</div>' +
+        '</div>' : '');
       L.DomEvent.disableClickPropagation(d);
       L.DomEvent.disableScrollPropagation(d);
       protegerClicsPanneau(d);
