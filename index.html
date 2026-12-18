@@ -336,7 +336,7 @@
     try { d = await r.json(); } catch(err){ /* réponse non JSON */ }
     if(r.ok && d && d.ok && d.maintenance) return {maintenance: true};
     if(r.ok && d && d.ok && d.cle) return {cle: d.cle, role: d.role || null, session: d.session || null, nomAffiche: d.nomAffiche || '', roleAffiche: d.roleAffiche || ''};
-    if(d && d.dejaEnUtilisation) return {dejaEnUtilisation: true};
+    if(d && d.dejaEnUtilisation) return {dejaEnUtilisation: true, maxAppareils: Number(d.maxAppareils) || 1};
     if(d && d.question) return {question: true};
     return {};
   }
@@ -1204,7 +1204,8 @@
         'Créé le ' + echapperHtml(fmtDateHeure(c.creeLe)) + '<br>' +
         'Dernière activité : ' + echapperHtml(fmtDateHeure(c.derniereConnexion)) +
         (c.enUtilisation ? ' · <b>En utilisation</b>' : '') +
-        (c.seuil ? ' · Recherches : ' + echapperHtml(c.compteur) + ' / ' + echapperHtml(c.seuil) : '') + '<br>' +
+        (c.maxAppareils > 1 ? ' · Appareils : ' + echapperHtml(c.appareilsActifs || 0) + ' / ' + echapperHtml(c.maxAppareils) : '') +
+        (c.sansReauth ? ' · Sans redemande du code' : (c.seuil ? ' · Recherches : ' + echapperHtml(c.compteur) + ' / ' + echapperHtml(c.seuil) : '')) + '<br>' +
         '<button type="button" class="supprimer-code" data-supprimer-code="' + echapperHtml(c.id) +
         '" data-nom-code="' + echapperHtml(c.nom) + '">Supprimer ce code</button></li>'
       ).join('');
@@ -1341,8 +1342,11 @@
       const res = await demanderCle(code);
       if(res.cle){ await deverrouiller(deb64(res.cle).buffer, res.role, code, res.session, res.nomAffiche, res.roleAffiche); return; }
       if(res.dejaEnUtilisation){
-        afficherErreur('Ce code est déjà en utilisation sur un autre appareil. ' +
-          'Réessaie plus tard : une session sans activité depuis 30 minutes libère le code.');
+        afficherErreur(res.maxAppareils > 1
+          ? 'Ce code est déjà en utilisation sur ' + res.maxAppareils + ' appareils, le maximum permis. ' +
+            'Réessaie plus tard : une session sans activité depuis 30 minutes libère une place, et tout se déconnecte à minuit.'
+          : 'Ce code est déjà en utilisation sur un autre appareil. ' +
+            'Réessaie plus tard : une session sans activité depuis 30 minutes libère le code.');
         $('msg-verrou').textContent = '';
         return;
       }
@@ -1974,17 +1978,26 @@
     }
 
     async function choisirLotClient(numero, depuisCarte){
+      // Retour visuel immédiat, et la localisation du lot part EN
+      // PARALLÈLE de la vérification du code (délai de clic,
+      // 2026-12-17) : si la vérification refuse, le résultat est
+      // jeté et la page se reverrouille comme avant.
+      msgLot.textContent = 'Localisation du lot ' + numero + '…';
+      const chiffresNouveau = numero.replace(/\D/g, '');
+      const idxExistant = selectionClient.findIndex(sel => sel.chiffres === chiffresNouveau);
+      const promesseCadastre = idxExistant >= 0 ? null
+        : requeteCadastre(Object.assign({}, FENETRE_SLSJ, {
+            where: "NO_LOT = '" + numero.replace(/'/g, "''") + "'",
+            outFields:'NO_LOT', returnGeometry:'true', outSR:'4326', f:'geojson'}))
+          .then(d => ({d}), erreur => ({erreur}));
       // Chaque nouvelle recherche revérifie le code personnel.
       if(!(await gardeRechercheClient(m => { msgLot.textContent = m; }))) return;
       listeLots.innerHTML = '';
-      const chiffresNouveau = numero.replace(/\D/g, '');
-      const idxExistant = selectionClient.findIndex(sel => sel.chiffres === chiffresNouveau);
       if(idxExistant >= 0){ retirerLotClient(idxExistant); return; }
-      msgLot.textContent = 'Localisation du lot ' + numero + '…';
       try {
-        const d = await requeteCadastre(Object.assign({}, FENETRE_SLSJ, {
-          where: "NO_LOT = '" + numero.replace(/'/g, "''") + "'",
-          outFields:'NO_LOT', returnGeometry:'true', outSR:'4326', f:'geojson'}));
+        const resultatCadastre = await promesseCadastre;
+        if(resultatCadastre.erreur) throw resultatCadastre.erreur;
+        const d = resultatCadastre.d;
         const feats = d.features || [];
         if(!feats.length){
           msgLot.textContent = 'Lot ' + numero + ' introuvable dans la région.';
@@ -2326,6 +2339,14 @@
     }
 
     async function afficherFicheClient(numero){
+      // Prime et données du lot partent EN PARALLÈLE de la
+      // vérification du code (délai de clic, 2026-12-17) : /prime
+      // revérifie le code côté serveur de toute façon, et si la
+      // garde refuse, la page se reverrouille sans rien afficher.
+      const chiffres = numero.replace(/\D/g, '');
+      const promessePrime = demanderPrimeClient(numero);
+      const promesseFrag = dechiffrerFragmentClient(chiffres.slice(0, 2))
+        .then(frag => ({frag}), erreur => ({erreur}));
       if(!(await gardeRechercheClient(m => { msgLot.textContent = m; }))) return;
       const seq = ++seqFicheClient;
       annulerRevel();
@@ -2351,15 +2372,16 @@
       ficheClient.appendChild(attente);
       montrerIndicateurCalcul('Calcul en cours…');
 
-      // La demande de prime part tout de suite : son attente réelle se
-      // fond dans la phase de calcul, sans rallonger la séquence.
-      const promessePrime = demanderPrimeClient(numero);
-      const chiffres = numero.replace(/\D/g, '');
+      // La demande de prime est déjà partie (en parallèle de la
+      // vérification) : son attente réelle se fond dans la phase de
+      // calcul, sans rallonger la séquence.
       let resume = null, erreurDonnees = false;
-      try {
-        const frag = await dechiffrerFragmentClient(chiffres.slice(0, 2));
+      const resultatFrag = await promesseFrag;
+      if(resultatFrag.erreur) erreurDonnees = true;
+      else {
+        const frag = resultatFrag.frag;
         resume = frag[chiffres] || frag[numero.replace(/ /g, '')] || null;
-      } catch(e){ erreurDonnees = true; }
+      }
       if(seq !== seqFicheClient) return; // un autre lot a été choisi entre-temps
       if(erreurDonnees){
         cacherIndicateurCalcul();
@@ -2602,9 +2624,16 @@
     // lot, dans l'ordre du dossier. La prime vient du mode multi de
     // /prime (composition unique côté serveur).
     async function afficherFicheClientCombinee(){
-      if(!(await gardeRechercheClient(m => { msgLot.textContent = m; }))) return;
       const dossier = selectionClient.slice();
       if(dossier.length < 2) return;
+      // Prime et fragments partent EN PARALLÈLE de la vérification
+      // du code (délai de clic, 2026-12-17), comme la fiche simple.
+      const promessePrime = demanderPrimeClientMulti(dossier.map(sel => sel.chiffres));
+      const promesseResumes = Promise.all(dossier.map(sel =>
+        dechiffrerFragmentClient(sel.chiffres.slice(0, 2))
+          .then(frag => ({ sel: sel, resume: (frag && frag[sel.chiffres]) || null }))))
+        .then(resumes => ({resumes}), erreur => ({erreur}));
+      if(!(await gardeRechercheClient(m => { msgLot.textContent = m; }))) return;
       const seq = ++seqFicheClient;
       annulerRevel();
       ouvrirBlocFicheClient(null);
@@ -2620,15 +2649,9 @@
       ficheClient.appendChild(attente);
       montrerIndicateurCalcul('Calcul en cours…');
 
-      const promessePrime = demanderPrimeClientMulti(dossier.map(sel => sel.chiffres));
-      const resumes = [];
-      let erreurDonnees = false;
-      try {
-        for(const sel of dossier){
-          const frag = await dechiffrerFragmentClient(sel.chiffres.slice(0, 2));
-          resumes.push({ sel: sel, resume: (frag && frag[sel.chiffres]) || null });
-        }
-      } catch(e){ erreurDonnees = true; }
+      const resultatResumes = await promesseResumes;
+      const resumes = resultatResumes.resumes || [];
+      const erreurDonnees = !!resultatResumes.erreur;
       if(seq !== seqFicheClient) return;
       if(erreurDonnees){
         cacherIndicateurCalcul();
